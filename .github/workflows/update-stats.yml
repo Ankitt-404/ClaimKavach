@@ -6,18 +6,17 @@ on:
     - cron: '0 0 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   update-stats:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Collect Repository Insights
+      - name: Collect insights
         uses: polygenelubricants/repository-insight-tracker@v1.0.0
         with:
           github-token: ${{ secrets.TOKEN }}
+          owner: Ankitt-404
+          repository: ClaimKavach
           branch: repository-insights
           format: json
           directory: .insights
