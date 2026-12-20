@@ -1,3 +1,5 @@
+![Repo veiws](https://komarev.com/ghpvc/?username=Ankitt-404-ClaimKavach&label=Repo+views)
+
 # Loan Assistant: Multi-Agent Loan Intake System with Human Approval
 
 A multi-agent system that talks to a loan applicant, calculates the numbers with exact code, compiles a traceable report, and hands the case to a real officer who makes the final decision.

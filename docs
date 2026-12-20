@@ -1,0 +1,3 @@
+Finding 1: salvage deducted on theft claims. The oracle (5,000 generated claims, seed 20261220) disagreed on 
+1,223 claims. The engine subtracted salvage value from theft settlements, though a stolen vehicle has none, underpaying by the salvage amount. Fixed by ignoring salvage for theft; added a regression test.
+
