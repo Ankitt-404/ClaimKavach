@@ -1,9 +1,9 @@
 import os
 from functools import lru_cache
 
-from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
+from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError, APIStatusError
 
-from app.llm.client import LlmRateLimitedError
+from app.llm.client import LlmRateLimitedError, LlmProviderError
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
@@ -34,6 +34,10 @@ def send_to_openrouter(model, messages, response_format, timeout_seconds) -> dic
         raise LlmRateLimitedError(str(error)) from error  # not retried: it would burn quota
     except (APITimeoutError, APIConnectionError) as error:
         raise TimeoutError(str(error)) from error  # retried once by LlmClient
+    except APIStatusError as error:
+        raise LlmProviderError(
+            f"provider returned {error.status_code}: {str(error)[:150]}"
+        ) from error
 
     usage = completion.usage
     return {

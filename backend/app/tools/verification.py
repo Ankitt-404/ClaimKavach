@@ -15,6 +15,7 @@ REQUIRED_CLAIM_FIELDS = (
     "location",
     "claimed_amount",
     "driver_licence_valid",
+    "third_party_injury"
 )
 
 
@@ -136,22 +137,36 @@ def check_driver_licence(claim: ClaimFacts) -> CheckResult:
     )
     return CheckResult("driver_licence_valid", is_valid, reason, "eligibility", "2.1")
 
+def police_report_required(
+    incident_type: str | None,
+    third_party_injury: bool,
+    claimed_amount: Decimal,
+    police_report_threshold: Decimal,
+) -> bool:
+    return (
+        incident_type in POLICE_REPORT_ALWAYS_REQUIRED
+        or third_party_injury
+        or claimed_amount > police_report_threshold
+    )
+
 
 def check_police_report(policy: PolicyTerms, claim: ClaimFacts) -> CheckResult:
-    report_required = (
-        claim.incident_type in POLICE_REPORT_ALWAYS_REQUIRED
-        or claim.third_party_injury
-        or claim.claimed_amount > policy.police_report_threshold
+        report_required = police_report_required(
+        claim.incident_type,
+        claim.third_party_injury,
+        claim.claimed_amount,
+        policy.police_report_threshold,
     )
-    has_report = bool(claim.police_report_number)
-    if report_required and not has_report:
-        return CheckResult(
+        has_report = bool(claim.police_report_number)
+        if report_required and not has_report:
+            return CheckResult(
             "police_report_present", False,
             "a police report is required for this claim but none was given",
             "missing_information", "4.2",
         )
-    reason = "police report provided" if report_required else "no police report required"
-    return CheckResult("police_report_present", True, reason, "missing_information", "4.2")
+        reason = "police report provided" if report_required else "no police report required"
+        return CheckResult("police_report_present", True, reason, "missing_information", "4.2")
+
 
 
 def check_reported_in_time(policy: PolicyTerms, claim: ClaimFacts) -> CheckResult:

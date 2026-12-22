@@ -48,6 +48,9 @@ class LlmRateLimitedError(LlmUnavailableError):
 class MalformedOutputError(LlmUnavailableError):
     pass
 
+class LlmProviderError(LlmUnavailableError):
+    pass
+
 
 @dataclass(frozen=True)
 class LlmResult:
@@ -125,7 +128,7 @@ class LlmClient:
                 database_session,
                 claim_id,
                 "model_call_failed",
-                {"reason": type(error).__name__, "request_hash": request_hash},
+                {"reason": type(error).__name__,"detail": str(error)[:200], "request_hash": request_hash},
             )
             raise
 
@@ -152,7 +155,7 @@ class LlmClient:
                 database_session,
                 claim_id,
                 "model_call_failed",
-                {"reason": "MalformedOutputError", "request_hash": llm_result.request_hash},
+                {"reason": "MalformedOutputError","detail": str(validation_error)[:200], "request_hash": llm_result.request_hash},
             )
             raise MalformedOutputError(str(validation_error)) from validation_error
 
