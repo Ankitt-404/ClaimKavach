@@ -27,6 +27,7 @@ VALID_CLAIM = ClaimFacts(
     location="Delhi",
     claimed_amount=Decimal("40000.00"),
     driver_licence_valid=True,
+    third_party_injury=False,
 )
 
 

@@ -40,7 +40,7 @@ class ClaimFacts:
     claimed_amount: Decimal | None = None
     driver_licence_valid: bool | None = None
     police_report_number: str | None = None
-    third_party_injury: bool = False
+    third_party_injury: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -162,7 +162,7 @@ def check_police_report(policy: PolicyTerms, claim: ClaimFacts) -> CheckResult:
             return CheckResult(
             "police_report_present", False,
             "a police report is required for this claim but none was given",
-            "missing_information", "4.2",
+            "missing_information", "4.3",
         )
         reason = "police report provided" if report_required else "no police report required"
         return CheckResult("police_report_present", True, reason, "missing_information", "4.2")
