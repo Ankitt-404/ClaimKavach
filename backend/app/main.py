@@ -5,7 +5,9 @@ from sqlalchemy.orm import Session
 from app.db import get_database_session
 
 app = FastAPI(title="Motor Claims Intake")
+from app.api.auth_routes import router as auth_router
 
+app.include_router(auth_router)
 
 @app.get("/health")
 def health_check(database_session: Session = Depends(get_database_session)):

@@ -35,17 +35,6 @@ def test_exclusions_are_always_returned(database_session):
     assert exclusion_numbers == {"2.1", "2.2", "2.3"}
 
 
-def test_print_similarity_ranges(database_session):
-    def top_similarity(question):
-        search_result = find_clauses(database_session, POLICY_ID, question)
-        return search_result.supporting_clauses[0].similarity
-
-    in_scope = [top_similarity(question) for question, _ in LABELLED_QUESTIONS]
-    out_of_scope = [top_similarity(question) for question in OFF_TOPIC_QUESTIONS]
-    print(f"\nin-scope top-1:     min {min(in_scope):.3f}  max {max(in_scope):.3f}")
-    print(f"out-of-scope top-1: min {min(out_of_scope):.3f}  max {max(out_of_scope):.3f}")
-
-def test_threshold_sweep(database_session):
     def top_similarity(question):
         search_result = find_clauses(database_session, POLICY_ID, question)
         return search_result.supporting_clauses[0].similarity
