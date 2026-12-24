@@ -9,7 +9,7 @@ from sqlalchemy import text, func, select
 from sqlalchemy.orm import Session
 
 from app.auth import InvalidTokenError, decode_access_token
-from app.db import engine
+from app.db import database_engine
 from app.models import User
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -23,7 +23,7 @@ class AuthenticatedUser:
 
 
 def get_database_session():
-    with Session(engine) as database_session:
+    with Session(database_engine) as database_session:
         yield database_session
 
 

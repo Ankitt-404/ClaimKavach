@@ -73,7 +73,7 @@ def login(
     if login_throttle.is_blocked(redis_client, email, client_ip):
         raise HTTPException(status_code=429, detail="Too many failed attempts. Try again later.")
 
-    user = database_session.scalar(select(User)).where(func.lower(User.email))
+    user = database_session.scalar(select(User).where(func.lower(User.email) == email))
     stored_hash= user.password_hash if user else get_placeholder_hash()
     password_is_correct= verify_password(stored_hash, login_request.password)
 

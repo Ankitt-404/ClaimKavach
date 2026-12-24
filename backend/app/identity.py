@@ -22,6 +22,7 @@ def start_claim(
     vehicle_registration: str,
     holder_name: str,
     reported_on: date | None = None,
+    claimant_user_id: str | None =None,
 ) -> str:
     """Verifies identity, then creates the claim. The caller commits."""
     policy_row = database_session.execute(
@@ -42,9 +43,12 @@ def start_claim(
         raise IdentityVerificationError("The details do not match our records.")
 
     claim_id = database_session.execute(
-        text("INSERT INTO claims (policy_id) VALUES (:policy_id) RETURNING id"),
-        {"policy_id": policy_row.id},
-    ).scalar_one()
+        text(
+            "INSERT INTO claims (policy_id, claimant_user_id) "
+            "VALUES (:policy_id, :claimant_user_id) RETURNING id"
+        ),
+        {"policy_id": policy_row.id, "claimant_user_id": claimant_user_id},
+        ).scalar_one()
 
     record_event(
         database_session,

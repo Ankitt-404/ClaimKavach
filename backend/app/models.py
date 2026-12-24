@@ -10,7 +10,7 @@ class User(Base):
     __tablename__="users"
 
     id: Mapped[str] = mapped_column(
-        Text, primarykey=True, server_default=text("gen_random_uuid()::text")
+        Text, primary_key=True, server_default=text("gen_random_uuid()::text")
     )
     email: Mapped[str] = mapped_column(Text)
     password_hash: Mapped[str] = mapped_column(Text)

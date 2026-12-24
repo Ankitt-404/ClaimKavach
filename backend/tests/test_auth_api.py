@@ -5,7 +5,7 @@ import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-
+from app.models import User
 from app.api.auth_routes import router as auth_router
 from app.api.dependencies import (
     AuthenticatedUser,
@@ -21,6 +21,7 @@ DEMO_PASSWORD = "demo-password-123"
 
 def create_user(database_session, role: str) -> tuple[str, str]:
     email = f"{role}-{uuid.uuid4().hex[:8]}@example.com"
+    
     user = User(email=email, password_hash=hash_password(DEMO_PASSWORD), role=role)
     database_session.add(user)
     database_session.flush()
