@@ -9,10 +9,19 @@ from app.api.auth_routes import router as auth_router
 app = FastAPI(title="Motor Claims Intake")
 from app.api.auth_routes import router as auth_router
 from app.api.claim_routes import router as claim_router
+from fastapi import APIRouter, FastAPI
+import fastapi_swagger_dark as fsd
+
+app = FastAPI(docs_url=None)
+router = APIRouter()
+
+fsd.install(router)
+app.include_router(router)
+
 
 app.include_router(auth_router)
 
-app.include_router(auth_router)
+
 app.include_router(claim_router)
 
 @app.get("/health")

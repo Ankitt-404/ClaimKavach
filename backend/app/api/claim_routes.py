@@ -5,7 +5,11 @@ from sqlalchemy.orm import Session
 from datetime import datetime
 from app.api.dependencies import get_database_session, require_claimant
 from app.identity import IdentityVerificationError, start_claim
+from app.agents.conversation import MAX_MESSAGE_LENGTH, handle_claimant_message
+from app.api.dependencies import get_database_session, get_llm_client, require_claimant
+from app.llm.client import SpendCapExceededError, LlmUnavailableError
 
+from app.submission import submit_claim
 router = APIRouter(prefix="/claims", tags=["claims"])
 
 
@@ -65,3 +69,109 @@ def get_claim(
         created_at=claim_row.created_at,
         updated_at=claim_row.updated_at,
     )
+class MessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
+
+
+class MessageResponse(BaseModel):
+    reply_text: str
+    citation_clause_number: str | None
+    saved_fields: list[str]
+    missing_fields: list[str]
+    needs_human: bool
+    ready_to_submit: bool
+
+
+@router.post("/{claim_id}/messages", response_model=MessageResponse)
+def send_message(
+    claim_id: str,
+    message_request: MessageRequest,
+    current_user=Depends(require_claimant),
+    database_session: Session = Depends(get_database_session),
+    llm_client=Depends(get_llm_client),
+):
+    claim_row = database_session.execute(
+        text(
+            "SELECT id, state FROM claims "
+            "WHERE id = :claim_id AND claimant_user_id = :user_id"
+        ),
+        {"claim_id": claim_id, "user_id": current_user.user_id},
+    ).one_or_none()
+    if claim_row is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if claim_row.state != "collecting":
+        raise HTTPException(status_code=409, detail="This claim is no longer accepting messages.")
+
+    try:
+        agent_reply = handle_claimant_message(
+            database_session, llm_client, str(claim_row.id), message_request.message
+        )
+    except ValueError as error:
+        database_session.rollback()
+        raise HTTPException(status_code=422, detail=str(error))
+    except SpendCapExceededError:
+        database_session.rollback()
+        raise HTTPException(
+            status_code=429, detail="Too many requests for this claim. Try again later."
+        )
+    database_session.commit()
+    return MessageResponse(
+        reply_text=agent_reply.reply_text,
+        citation_clause_number=agent_reply.citation_clause_number,
+        saved_fields=list(agent_reply.saved_fields),
+        missing_fields=list(agent_reply.missing_fields),
+        needs_human=agent_reply.needs_human,
+        ready_to_submit=not agent_reply.missing_fields,
+    )
+class SubmitResponse(BaseModel):
+    state: str
+    outcome: str
+
+
+@router.post("/{claim_id}/submit", response_model=SubmitResponse)
+def submit_claim_for_review(
+    claim_id: str,
+    current_user=Depends(require_claimant),
+    database_session: Session = Depends(get_database_session),
+    llm_client=Depends(get_llm_client),
+):
+    # FOR UPDATE: a second simultaneous submit waits here, then sees the new state
+    claim_row = database_session.execute(
+        text(
+            "SELECT id, policy_id, state FROM claims "
+            "WHERE id = :claim_id AND claimant_user_id = :user_id FOR UPDATE"
+        ),
+        {"claim_id": claim_id, "user_id": current_user.user_id},
+    ).one_or_none()
+    if claim_row is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if claim_row.state != "collecting":
+        raise HTTPException(status_code=409, detail="This claim has already been submitted.")
+
+    try:
+        result = submit_claim(
+            database_session, llm_client, str(claim_row.id), claim_row.policy_id
+        )
+    except SpendCapExceededError:
+        database_session.rollback()
+        raise HTTPException(
+            status_code=429, detail="Too many requests for this claim. Try again later."
+        )
+    except LlmUnavailableError:
+        database_session.rollback()
+        raise HTTPException(
+            status_code=503, detail="The service is busy right now. Please try again shortly."
+        )
+    database_session.commit()
+
+    if result["outcome"] == "needs_information":
+        raise HTTPException(
+            status_code=409,
+            detail="Some required details are still missing. Keep chatting to provide them.",
+        )
+    final_state = database_session.execute(
+        text("SELECT state FROM claims WHERE id = :claim_id"),
+        {"claim_id": str(claim_row.id)},
+    ).scalar_one()
+    return SubmitResponse(state=final_state, outcome=result["outcome"])

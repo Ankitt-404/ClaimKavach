@@ -4,7 +4,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-
+from app.agents.conversation import AgentReply
+from app.api.dependencies import get_llm_client
+from app.llm.client import SpendCapExceededError, LlmUnavailableError
 from app.api.claim_routes import router as claim_router
 from app.api.dependencies import get_database_session
 from app.auth import create_access_token, hash_password
@@ -34,6 +36,7 @@ def claims_client(database_session):
     test_app = FastAPI()
     test_app.include_router(claim_router)
     test_app.dependency_overrides[get_database_session] = lambda: database_session
+    test_app.dependency_overrides[get_llm_client] = lambda: object()
     return TestClient(test_app)
 
 
@@ -141,3 +144,196 @@ def test_adjuster_cannot_use_the_claimant_read_endpoint(
         f"/claims/{claim_id}", headers=bearer_header(adjuster_id)
     )
     assert response.status_code == 403
+
+def make_fake_reply() -> AgentReply:
+        return AgentReply(
+        reply_text="Thanks, noted.",
+        citation_clause_number=None,
+        saved_fields=("incident_type",),
+        rejected_fields=("policy_id",),
+        missing_fields=("incident_date",),
+        used_fallback=False,
+        needs_human=False,
+    )
+
+
+def test_owner_message_returns_reply_without_internal_fields(
+    claims_client, database_session, policy_details, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.api.claim_routes.handle_claimant_message",
+        lambda *arguments, **keyword_arguments: make_fake_reply(),
+    )
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/messages",
+        json={"message": "I hit a pole yesterday"},
+        headers=bearer_header(user_id),
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["reply_text"] == "Thanks, noted."
+    assert body["saved_fields"] == ["incident_type"]
+    assert "rejected_fields" not in body
+    assert "fallback_reason" not in body
+
+
+def test_message_to_another_users_claim_is_404_and_agent_not_called(
+    claims_client, database_session, policy_details, monkeypatch
+):
+    agent_calls = []
+    monkeypatch.setattr(
+        "app.api.claim_routes.handle_claimant_message",
+        lambda *arguments, **keyword_arguments: agent_calls.append(1),
+    )
+    owner_id = create_user(database_session, "claimant")
+    other_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, owner_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/messages",
+        json={"message": "hello"},
+        headers=bearer_header(other_id),
+    )
+    assert response.status_code == 404
+    assert agent_calls == []
+
+
+def test_adjuster_cannot_send_claimant_messages(
+    claims_client, database_session, policy_details
+):
+    owner_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim_through_api(claims_client, owner_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/messages",
+        json={"message": "hello"},
+        headers=bearer_header(adjuster_id),
+    )
+    assert response.status_code == 403
+
+
+def test_blank_message_from_the_agent_is_422(
+    claims_client, database_session, policy_details, monkeypatch
+):
+    def raise_empty(*arguments, **keyword_arguments):
+        raise ValueError("empty message")
+
+    monkeypatch.setattr("app.api.claim_routes.handle_claimant_message", raise_empty)
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/messages",
+        json={"message": "   "},
+        headers=bearer_header(user_id),
+    )
+    assert response.status_code == 422
+
+
+def test_spend_cap_becomes_429(claims_client, database_session, policy_details, monkeypatch):
+    def raise_cap(*arguments, **keyword_arguments):
+        raise SpendCapExceededError("daily call cap reached")
+
+    monkeypatch.setattr("app.api.claim_routes.handle_claimant_message", raise_cap)
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/messages",
+        json={"message": "hello"},
+        headers=bearer_header(user_id),
+    )
+    assert response.status_code == 429
+
+
+def test_message_body_rejects_extra_fields(
+    claims_client, database_session, policy_details
+):
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/messages",
+        json={"message": "hello", "claim_state": "approved"},
+        headers=bearer_header(user_id),
+    )
+    assert response.status_code == 422
+
+def test_owner_submit_returns_the_outcome(
+    claims_client, database_session, policy_details, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.api.claim_routes.submit_claim",
+        lambda *arguments, **keyword_arguments: {"outcome": "under_review"},
+    )
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/submit", headers=bearer_header(user_id)
+    )
+    assert response.status_code == 200
+    assert response.json()["outcome"] == "under_review"
+
+
+def test_submit_with_missing_information_is_409(
+    claims_client, database_session, policy_details, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.api.claim_routes.submit_claim",
+        lambda *arguments, **keyword_arguments: {"outcome": "needs_information"},
+    )
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/submit", headers=bearer_header(user_id)
+    )
+    assert response.status_code == 409
+
+
+def test_submit_on_another_users_claim_is_404_and_pipeline_not_run(
+    claims_client, database_session, policy_details, monkeypatch
+):
+    pipeline_calls = []
+    monkeypatch.setattr(
+        "app.api.claim_routes.submit_claim",
+        lambda *arguments, **keyword_arguments: pipeline_calls.append(1),
+    )
+    owner_id = create_user(database_session, "claimant")
+    other_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, owner_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/submit", headers=bearer_header(other_id)
+    )
+    assert response.status_code == 404
+    assert pipeline_calls == []
+
+
+def test_adjuster_cannot_submit(claims_client, database_session, policy_details):
+    owner_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim_through_api(claims_client, owner_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/submit", headers=bearer_header(adjuster_id)
+    )
+    assert response.status_code == 403
+
+
+def test_submit_maps_spend_cap_to_429_and_outage_to_503(
+    claims_client, database_session, policy_details, monkeypatch
+):
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+
+    def raise_cap(*arguments, **keyword_arguments):
+        raise SpendCapExceededError("daily call cap reached")
+
+    def raise_outage(*arguments, **keyword_arguments):
+        raise LlmUnavailableError("provider down")
+
+    monkeypatch.setattr("app.api.claim_routes.submit_claim", raise_cap)
+    assert claims_client.post(
+        f"/claims/{claim_id}/submit", headers=bearer_header(user_id)
+    ).status_code == 429
+
+    monkeypatch.setattr("app.api.claim_routes.submit_claim", raise_outage)
+    assert claims_client.post(
+        f"/claims/{claim_id}/submit", headers=bearer_header(user_id)
+    ).status_code == 503

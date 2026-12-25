@@ -279,6 +279,6 @@ def build_default_client() -> LlmClient:
             os.environ.get("REDIS_URL", "redis://localhost:6379"), decode_responses=True
         ),
         model=os.environ.get("OPENROUTER_MODEL", "unset"),
-        mode=os.environ.get("LLM_MODE", "replay"),
+        mode=os.environ.get("LLM_MODE", "live"),
         api_call=send_to_openrouter,
     )

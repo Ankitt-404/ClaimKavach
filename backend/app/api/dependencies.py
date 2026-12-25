@@ -7,13 +7,17 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import text, func, select
 from sqlalchemy.orm import Session
-
+from app.llm.client import build_default_client
 from app.auth import InvalidTokenError, decode_access_token
 from app.db import database_engine
 from app.models import User
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
+
+@lru_cache(maxsize=1)
+def get_llm_client():
+    return build_default_client()
 
 @dataclass(frozen=True)
 class AuthenticatedUser:
