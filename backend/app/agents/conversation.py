@@ -413,16 +413,35 @@ def handle_claimant_message(
         fallback_reason = FallbackReason.PROMISE
 
     if not used_fallback:
-        progress_text = build_progress_text(saved_fields, missing_fields)
-        if verified_clause is not None:
-            # a verified coverage answer keeps the model's wording; code adds the question
-            reply_text = f"{reply_text} {progress_text}"
-        else:
-            reply_text = progress_text
+            verified_clause = verify_coverage_answer(agent_turn.coverage_answer, clauses_by_number)
+    reply_text = agent_turn.reply.strip()
+    citation_line = None
+    used_fallback = False
+    fallback_reason: FallbackReason | None = None
 
-    if used_fallback and missing_fields:
-        readable_fields = ", ".join(field.replace("_", " ") for field in missing_fields)
-        reply_text += f" To continue, I still need: {readable_fields}."
+    if agent_turn.coverage_answer is not None and verified_clause is None:
+        reply_text, used_fallback = CANNOT_CONFIRM_REPLY, True
+        if agent_turn.coverage_answer.clause_number.strip() not in clauses_by_number:
+            fallback_reason = FallbackReason.NO_CLAUSE
+        else:
+            fallback_reason = FallbackReason.QUOTE_NOT_FOUND
+    elif verified_clause is not None:
+        citation_line = (
+            f"Policy reference: Clause {verified_clause.clause_number} "
+            f'(page {verified_clause.page}): "{agent_turn.coverage_answer.quote.strip()}"'
+        )
+        # the model's own wording is shown only on this path, so only here does it
+        # need the promise check
+        if any(pattern.search(reply_text) for pattern in FORBIDDEN_PATTERNS):
+            reply_text, citation_line, used_fallback = NO_PROMISES_REPLY, None, True
+            fallback_reason = FallbackReason.PROMISE
+
+    progress_text = build_progress_text(saved_fields, missing_fields)
+    if used_fallback or verified_clause is not None:
+        reply_text = f"{reply_text} {progress_text}"
+    else:
+        # the model's wording is never shown here, so code writes the whole reply
+        reply_text = progress_text
 
     final_text = reply_text + (f"\n\n{citation_line}" if citation_line else "")
     record_event(

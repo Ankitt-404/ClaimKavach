@@ -11,10 +11,11 @@ from app.api.auth_routes import router as auth_router
 from app.api.claim_routes import router as claim_router
 from fastapi import APIRouter, FastAPI
 import fastapi_swagger_dark as fsd
+from app.api.adjuster_routes import router as adjuster_router
 
 app = FastAPI(docs_url=None)
 router = APIRouter()
-
+app.include_router(adjuster_router)
 fsd.install(router)
 app.include_router(router)
 

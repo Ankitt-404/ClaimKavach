@@ -8,6 +8,8 @@ from app.identity import IdentityVerificationError, start_claim
 from app.agents.conversation import MAX_MESSAGE_LENGTH, handle_claimant_message
 from app.api.dependencies import get_database_session, get_llm_client, require_claimant
 from app.llm.client import SpendCapExceededError, LlmUnavailableError
+from sqlalchemy.exc import OperationalError
+from app.claim_details import load_current_details
 
 from app.submission import submit_claim
 router = APIRouter(prefix="/claims", tags=["claims"])
@@ -81,6 +83,7 @@ class MessageResponse(BaseModel):
     missing_fields: list[str]
     needs_human: bool
     ready_to_submit: bool
+    details_so_far: dict[str, str]
 
 
 @router.post("/{claim_id}/messages", response_model=MessageResponse)
@@ -116,14 +119,19 @@ def send_message(
             status_code=429, detail="Too many requests for this claim. Try again later."
         )
     database_session.commit()
+    current_details = load_current_details(database_session, str(claim_row.id))
     return MessageResponse(
-        reply_text=agent_reply.reply_text,
-        citation_clause_number=agent_reply.citation_clause_number,
-        saved_fields=list(agent_reply.saved_fields),
-        missing_fields=list(agent_reply.missing_fields),
-        needs_human=agent_reply.needs_human,
-        ready_to_submit=not agent_reply.missing_fields,
-    )
+            reply_text=agent_reply.reply_text,
+            citation_clause_number=agent_reply.citation_clause_number,
+            saved_fields=list(agent_reply.saved_fields),
+            missing_fields=list(agent_reply.missing_fields),
+            needs_human=agent_reply.needs_human,
+            ready_to_submit=not agent_reply.missing_fields,
+            details_so_far={
+                name: str(detail.field_value) for name, detail in current_details.items()
+            },
+        )
+
 class SubmitResponse(BaseModel):
     state: str
     outcome: str
@@ -160,10 +168,17 @@ def submit_claim_for_review(
         )
     except LlmUnavailableError:
         database_session.rollback()
+        
+        raise HTTPException(
+            status_code=503, detail="The service is busy right now. Please try again shortly."
+        )
+    except OperationalError:
+        database_session.rollback()
         raise HTTPException(
             status_code=503, detail="The service is busy right now. Please try again shortly."
         )
     database_session.commit()
+    
 
     if result["outcome"] == "needs_information":
         raise HTTPException(
