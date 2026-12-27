@@ -91,7 +91,7 @@ def check_required_fields(claim: ClaimFacts) -> CheckResult:
         )
     return CheckResult(
         "required_fields_complete", True, "all required fields present",
-        "missing_information", "4.2",
+        "missing_information", "4.3",
     )
 
 

@@ -244,3 +244,34 @@ def reopen_claim(
         )
     database_session.commit()
     return ReopenResponse(claim_id=str(claim_row.id), state="collecting")
+
+class ClaimListItem(BaseModel):
+    id: str
+    policy_id: str
+    state: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@router.get("", response_model=list[ClaimListItem])
+def list_my_claims(
+    current_user=Depends(require_claimant),
+    database_session: Session = Depends(get_database_session),
+):
+    claim_rows = database_session.execute(
+        text(
+            "SELECT id, policy_id, state, created_at, updated_at FROM claims "
+            "WHERE claimant_user_id = :user_id ORDER BY created_at DESC LIMIT 100"
+        ),
+        {"user_id": current_user.user_id},
+    ).all()
+    return [
+        ClaimListItem(
+            id=str(claim_row.id),
+            policy_id=claim_row.policy_id,
+            state=claim_row.state,
+            created_at=claim_row.created_at,
+            updated_at=claim_row.updated_at,
+        )
+        for claim_row in claim_rows
+    ]

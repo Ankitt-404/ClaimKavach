@@ -406,3 +406,16 @@ def test_adjuster_cannot_reopen(claims_client, database_session, policy_details)
         f"/claims/{claim_id}/reopen", headers=bearer_header(adjuster_id)
     )
     assert response.status_code == 403
+
+def test_claimant_lists_only_their_own_claims(
+    claims_client, database_session, policy_details
+):
+    owner_id = create_user(database_session, "claimant")
+    other_id = create_user(database_session, "claimant")
+    own_claim_id = create_claim_through_api(claims_client, owner_id, policy_details)
+    other_claim_id = create_claim_through_api(claims_client, other_id, policy_details)
+    response = claims_client.get("/claims", headers=bearer_header(owner_id))
+    assert response.status_code == 200
+    listed_ids = [item["id"] for item in response.json()]
+    assert own_claim_id in listed_ids
+    assert other_claim_id not in listed_ids
