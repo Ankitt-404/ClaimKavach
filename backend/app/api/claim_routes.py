@@ -10,6 +10,7 @@ from app.api.dependencies import get_database_session, get_llm_client, require_c
 from app.llm.client import SpendCapExceededError, LlmUnavailableError
 from sqlalchemy.exc import OperationalError
 from app.claim_details import load_current_details
+from app.state_machine import InvalidTransitionError, PermissionDeniedError, transition_claim
 
 from app.submission import submit_claim
 router = APIRouter(prefix="/claims", tags=["claims"])
@@ -27,6 +28,7 @@ class ClaimResponse(BaseModel):
     state: str
     created_at: datetime
     updated_at: datetime
+    message_from_adjuster: str | None = None
     
 @router.post("", status_code=201)
 def create_claim(
@@ -64,12 +66,24 @@ def get_claim(
     ).one_or_none()
     if claim_row is None:
         raise HTTPException(status_code=404, detail="Claim not found")
+    message_from_adjuster = None
+    if claim_row.state == "needs_documents":
+        message_from_adjuster = database_session.execute(
+            text(
+                "SELECT reason FROM decisions "
+                "WHERE claim_id = :claim_id AND decision = 'needs_documents' "
+                "ORDER BY id DESC LIMIT 1"
+            ),
+            {"claim_id": str(claim_row.id)},
+        ).scalar_one_or_none()
     return ClaimResponse(
         id=str(claim_row.id),
         policy_id=claim_row.policy_id,
         state=claim_row.state,
         created_at=claim_row.created_at,
         updated_at=claim_row.updated_at,
+        message_from_adjuster=message_from_adjuster
+        
     )
 class MessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -190,3 +204,43 @@ def submit_claim_for_review(
         {"claim_id": str(claim_row.id)},
     ).scalar_one()
     return SubmitResponse(state=final_state, outcome=result["outcome"])
+
+class ReopenResponse(BaseModel):
+    claim_id: str
+    state: str
+
+
+@router.post("/{claim_id}/reopen", response_model=ReopenResponse)
+def reopen_claim(
+    claim_id: str,
+    current_user=Depends(require_claimant),
+    database_session: Session = Depends(get_database_session),
+):
+    claim_row = database_session.execute(
+        text(
+            "SELECT id, state FROM claims "
+            "WHERE id = :claim_id AND claimant_user_id = :user_id FOR UPDATE"
+        ),
+        {"claim_id": claim_id, "user_id": current_user.user_id},
+    ).one_or_none()
+    if claim_row is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if claim_row.state != "needs_documents":
+        raise HTTPException(
+            status_code=409, detail="This claim is not waiting for more information."
+        )
+    try:
+        transition_claim(
+            database_session,
+            str(claim_row.id),
+            "collecting",
+            "claimant",
+            current_user.user_id,
+        )
+    except (InvalidTransitionError, PermissionDeniedError):
+        database_session.rollback()
+        raise HTTPException(
+            status_code=409, detail="This claim is not waiting for more information."
+        )
+    database_session.commit()
+    return ReopenResponse(claim_id=str(claim_row.id), state="collecting")

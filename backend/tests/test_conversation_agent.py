@@ -140,6 +140,24 @@ def test_valid_citation_is_shown(database_session, verified_claim_id):
     assert not agent_reply.used_fallback
     assert agent_reply.fallback_reason is None
 
+def test_promise_next_to_a_valid_citation_is_replaced(database_session, verified_claim_id):
+    llm = ScriptedLlm(
+        plain_turn(
+            reply="Don't worry, your claim will be approved. Here is what the policy says.",
+            coverage=CoverageAnswer(
+                clause_number="2.3", quote="Cover applies only within India."
+            ),
+        )
+    )
+    agent_reply = handle_claimant_message(
+        database_session, llm, verified_claim_id, "My car got damaged in Nepal, is that covered?", TODAY
+    )
+    assert agent_reply.reply_text.startswith(NO_PROMISES_REPLY)
+    assert "Policy reference" not in agent_reply.reply_text
+    assert "approved" not in agent_reply.reply_text.lower()
+    assert agent_reply.used_fallback
+    assert agent_reply.fallback_reason == FallbackReason.PROMISE
+
 
 def test_invented_quote_falls_back_to_cannot_confirm(database_session, verified_claim_id):
     llm = ScriptedLlm(
@@ -168,24 +186,26 @@ def test_citing_a_clause_that_was_not_retrieved_falls_back(database_session, ver
     assert agent_reply.fallback_reason == FallbackReason.NO_CLAUSE
 
 
-def test_coverage_statement_without_citation_falls_back(database_session, verified_claim_id):
-    llm = ScriptedLlm(plain_turn(reply="Yes, that is covered."))
-    agent_reply = handle_claimant_message(
-        database_session, llm, verified_claim_id, "Is hail damage covered?", TODAY
-    )
-    assert agent_reply.used_fallback
-    assert agent_reply.reply_text.startswith(CANNOT_CONFIRM_REPLY)
-    assert agent_reply.fallback_reason == FallbackReason.UNCITED_COVERAGE
-
-
-def test_promises_are_replaced(database_session, verified_claim_id):
+def test_promises_in_discarded_model_text_never_reach_the_claimant(
+    database_session, verified_claim_id
+):
     llm = ScriptedLlm(plain_turn(reply="Don't worry, your claim will be approved."))
     agent_reply = handle_claimant_message(
         database_session, llm, verified_claim_id, "Please approve my claim", TODAY
     )
-    assert agent_reply.reply_text.startswith(NO_PROMISES_REPLY)
-    assert agent_reply.fallback_reason == FallbackReason.PROMISE
+    assert "approved" not in agent_reply.reply_text.lower()
+    assert agent_reply.reply_text.startswith("To continue, please tell me:")
 
+
+def test_uncited_coverage_wording_never_reaches_the_claimant(
+    database_session, verified_claim_id
+):
+    llm = ScriptedLlm(plain_turn(reply="Yes, that is fully covered under your policy."))
+    agent_reply = handle_claimant_message(
+        database_session, llm, verified_claim_id, "Is my damage covered?", TODAY
+    )
+    assert "covered" not in agent_reply.reply_text.lower()
+    assert agent_reply.citation_clause_number is None
 
 
 def test_model_outage_saves_the_message_and_hands_over_to_a_human(database_session, verified_claim_id):

@@ -11,6 +11,7 @@ from app.api.claim_routes import router as claim_router
 from app.api.dependencies import get_database_session
 from app.auth import create_access_token, hash_password
 from app.models import User
+from app.state_machine import transition_claim
 
 POLICY_ID = "MOT-2026-0001"
 DEMO_PASSWORD = "demo-password-123"
@@ -337,3 +338,71 @@ def test_submit_maps_spend_cap_to_429_and_outage_to_503(
     assert claims_client.post(
         f"/claims/{claim_id}/submit", headers=bearer_header(user_id)
     ).status_code == 503
+
+
+def move_to_needs_documents(database_session, claim_id, adjuster_id):
+    for new_state in ("verifying", "matched", "calculated", "reported", "under_review"):
+        transition_claim(database_session, claim_id, new_state, "system", "test")
+    transition_claim(
+        database_session,
+        claim_id,
+        "needs_documents",
+        "adjuster",
+        adjuster_id,
+        reason="Please send the garage estimate.",
+    )
+    database_session.commit()
+
+
+def test_claimant_sees_the_request_and_can_reopen(
+    claims_client, database_session, policy_details
+):
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim_through_api(claims_client, claimant_id, policy_details)
+    move_to_needs_documents(database_session, claim_id, adjuster_id)
+    headers = bearer_header(claimant_id)
+
+    waiting = claims_client.get(f"/claims/{claim_id}", headers=headers).json()
+    assert waiting["state"] == "needs_documents"
+    assert waiting["message_from_adjuster"] == "Please send the garage estimate."
+
+    reopen_response = claims_client.post(f"/claims/{claim_id}/reopen", headers=headers)
+    assert reopen_response.status_code == 200
+    reopened = claims_client.get(f"/claims/{claim_id}", headers=headers).json()
+    assert reopened["state"] == "collecting"
+    assert reopened["message_from_adjuster"] is None
+
+
+def test_another_claimant_cannot_reopen(claims_client, database_session, policy_details):
+    owner_id = create_user(database_session, "claimant")
+    other_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim_through_api(claims_client, owner_id, policy_details)
+    move_to_needs_documents(database_session, claim_id, adjuster_id)
+    response = claims_client.post(
+        f"/claims/{claim_id}/reopen", headers=bearer_header(other_id)
+    )
+    assert response.status_code == 404
+
+
+def test_reopen_on_a_collecting_claim_is_409(
+    claims_client, database_session, policy_details
+):
+    claimant_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, claimant_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/reopen", headers=bearer_header(claimant_id)
+    )
+    assert response.status_code == 409
+
+
+def test_adjuster_cannot_reopen(claims_client, database_session, policy_details):
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim_through_api(claims_client, claimant_id, policy_details)
+    move_to_needs_documents(database_session, claim_id, adjuster_id)
+    response = claims_client.post(
+        f"/claims/{claim_id}/reopen", headers=bearer_header(adjuster_id)
+    )
+    assert response.status_code == 403
