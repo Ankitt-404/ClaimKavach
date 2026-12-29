@@ -15,6 +15,10 @@ from app.state_machine import transition_claim
 
 POLICY_ID = "MOT-2026-0001"
 DEMO_PASSWORD = "demo-password-123"
+ESTIMATE_BODY = {
+    "parts": [{"description": "front bumper", "part_type": "fibre_plastic", "cost": "25000.00"}],
+    "labour_cost": "15000.00",
+}
 
 
 def bearer_header(user_id: str) -> dict:
@@ -419,3 +423,67 @@ def test_claimant_lists_only_their_own_claims(
     listed_ids = [item["id"] for item in response.json()]
     assert own_claim_id in listed_ids
     assert other_claim_id not in listed_ids
+
+
+
+
+def test_owner_saves_a_garage_estimate(claims_client, database_session, policy_details):
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = claims_client.post(
+        f"/claims/{claim_id}/estimate", json=ESTIMATE_BODY, headers=bearer_header(user_id)
+    )
+    assert response.status_code == 201
+    assert response.json()["source"] == "garage_estimate"
+    assert response.json()["parts_total"] == "25000.00"
+    stored_row = database_session.execute(
+        text("SELECT source, created_by FROM repair_estimates WHERE claim_id = :claim_id"),
+        {"claim_id": claim_id},
+    ).one()
+    assert stored_row.source == "garage_estimate"
+    assert stored_row.created_by == user_id
+
+
+def test_estimate_rejects_unknown_part_type_and_a_source_field(
+    claims_client, database_session, policy_details
+):
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    headers = bearer_header(user_id)
+    url = f"/claims/{claim_id}/estimate"
+    bad_part_body = {
+        **ESTIMATE_BODY,
+        "parts": [{"description": "x", "part_type": "unobtainium", "cost": "10.00"}],
+    }
+    assert claims_client.post(url, json=bad_part_body, headers=headers).status_code == 422
+    with_source = {**ESTIMATE_BODY, "source": "adjuster_assessment"}
+    assert claims_client.post(url, json=with_source, headers=headers).status_code == 422
+
+
+def test_estimate_on_another_users_claim_is_404_and_adjuster_is_403(
+    claims_client, database_session, policy_details
+):
+    owner_id = create_user(database_session, "claimant")
+    other_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim_through_api(claims_client, owner_id, policy_details)
+    url = f"/claims/{claim_id}/estimate"
+    assert claims_client.post(
+        url, json=ESTIMATE_BODY, headers=bearer_header(other_id)
+    ).status_code == 404
+    assert claims_client.post(
+        url, json=ESTIMATE_BODY, headers=bearer_header(adjuster_id)
+    ).status_code == 403
+
+
+def test_estimate_after_the_claim_left_collecting_is_409(
+    claims_client, database_session, policy_details
+):
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    transition_claim(database_session, claim_id, "verifying", "system", "test")
+    database_session.commit()
+    response = claims_client.post(
+        f"/claims/{claim_id}/estimate", json=ESTIMATE_BODY, headers=bearer_header(user_id)
+    )
+    assert response.status_code == 409

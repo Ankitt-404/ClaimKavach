@@ -11,7 +11,10 @@ from app.llm.client import SpendCapExceededError, LlmUnavailableError
 from sqlalchemy.exc import OperationalError
 from app.claim_details import load_current_details
 from app.state_machine import InvalidTransitionError, PermissionDeniedError, transition_claim
+from decimal import Decimal
 
+from app.api.estimate_schemas import EstimateInput
+from app.estimates import GARAGE_ESTIMATE, save_estimate
 from app.submission import submit_claim
 router = APIRouter(prefix="/claims", tags=["claims"])
 
@@ -275,3 +278,51 @@ def list_my_claims(
         )
         for claim_row in claim_rows
     ]
+
+class EstimateSavedResponse(BaseModel):
+    claim_id: str
+    source: str
+    parts_total: Decimal
+    labour_cost: Decimal
+    salvage_value: Decimal
+
+
+@router.post("/{claim_id}/estimate", status_code=201, response_model=EstimateSavedResponse)
+def save_garage_estimate(
+    claim_id: str,
+    estimate_input: EstimateInput,
+    current_user=Depends(require_claimant),
+    database_session: Session = Depends(get_database_session),
+):
+    claim_row = database_session.execute(
+        text(
+            "SELECT id, state FROM claims "
+            "WHERE id = :claim_id AND claimant_user_id = :user_id FOR UPDATE"
+        ),
+        {"claim_id": claim_id, "user_id": current_user.user_id},
+    ).one_or_none()
+    if claim_row is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if claim_row.state != "collecting":
+        raise HTTPException(
+            status_code=409,
+            detail="An estimate can only be added while the claim is being filled in.",
+        )
+    parts = estimate_input.to_part_lines()
+    save_estimate(
+        database_session,
+        str(claim_row.id),
+        GARAGE_ESTIMATE,
+        current_user.user_id,
+        parts,
+        estimate_input.labour_cost,
+        estimate_input.salvage_value,
+    )
+    database_session.commit()
+    return EstimateSavedResponse(
+        claim_id=str(claim_row.id),
+        source=GARAGE_ESTIMATE,
+        parts_total=sum((part.cost for part in parts), Decimal("0")),
+        labour_cost=estimate_input.labour_cost,
+        salvage_value=estimate_input.salvage_value,
+    )

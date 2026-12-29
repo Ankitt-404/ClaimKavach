@@ -68,6 +68,7 @@ def run_claim_pipeline(
     policy: PolicyContext,
     claimant_messages: list[str],
     estimate: RepairEstimate | None = None,
+    estimate_is_provisional: bool =False,
 ):
     """Runs a collecting claim up to under_review. The caller commits."""
 
@@ -169,6 +170,15 @@ def run_claim_pipeline(
                     "N1", "Payable amount not calculated: no itemised repair estimate.", True
                 )
             )
+        elif estimate_is_provisional:
+            sources.append(
+                ReportSource(
+                    "N2",
+                    "Payable amount is provisional: it uses the garage estimate, "
+                    "which an adjuster has not yet accessed.",
+                    True,
+                )
+            )   
         report_result = create_report(database_session, llm_client, claim_id, sources)
         move("reported")
         move("under_review")
