@@ -4,7 +4,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-
+from app.claim_details import CurrentDetail
 from app.api.adjuster_routes import router as adjuster_router
 from app.api.claim_routes import router as claim_router
 from app.api.dependencies import get_database_session
@@ -12,6 +12,10 @@ from app.auth import create_access_token, hash_password
 from app.models import User
 from app.state_machine import transition_claim
 from app.events import record_event
+from decimal import Decimal
+
+from app.estimates import ADJUSTER_ASSESSMENT, GARAGE_ESTIMATE, load_latest_estimate, save_estimate
+from app.tools.calculation import PartLine
 
 POLICY_ID = "MOT-2026-0001"
 DEMO_PASSWORD = "demo-password-123"
@@ -233,3 +237,115 @@ def test_detail_shows_report_and_conversation_to_the_adjuster_only(
         f"/adjuster/claims/{claim_id}", headers=bearer_header(claimant_id)
     )
     assert claimant_response.status_code == 403
+
+ASSESSMENT_BODY = {
+    "parts": [{"description": "front bumper", "part_type": "fibre_plastic", "cost": "20000.00"}],
+    "labour_cost": "10000.00",
+}
+
+
+def test_claimant_cannot_post_an_assessment(adjuster_client, database_session, policy_details):
+    claimant_id = create_user(database_session, "claimant")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    move_to_under_review(database_session, claim_id)
+    response = adjuster_client.post(
+        f"/adjuster/claims/{claim_id}/estimate",
+        json=ASSESSMENT_BODY,
+        headers=bearer_header(claimant_id),
+    )
+    assert response.status_code == 403
+
+
+def test_assessment_on_an_unknown_claim_is_404(adjuster_client, database_session):
+    adjuster_id = create_user(database_session, "adjuster")
+    response = adjuster_client.post(
+        f"/adjuster/claims/{uuid.uuid4()}/estimate",
+        json=ASSESSMENT_BODY,
+        headers=bearer_header(adjuster_id),
+    )
+    assert response.status_code == 404
+
+
+def test_assessment_before_the_claim_is_under_review_is_409(
+    adjuster_client, database_session, policy_details
+):
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    response = adjuster_client.post(
+        f"/adjuster/claims/{claim_id}/estimate",
+        json=ASSESSMENT_BODY,
+        headers=bearer_header(adjuster_id),
+    )
+    assert response.status_code == 409
+
+
+def test_adjuster_assessment_overrides_the_garage_estimate(
+    adjuster_client, database_session, policy_details
+):
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    garage_parts = (PartLine("front bumper", "fibre_plastic", Decimal("50000.00")),)
+    assessed_parts = (PartLine("front bumper", "fibre_plastic", Decimal("20000.00")),)
+    save_estimate(
+        database_session, claim_id, ADJUSTER_ASSESSMENT, adjuster_id,
+        assessed_parts, Decimal("5000.00"), Decimal("0"),
+    )
+    save_estimate(
+        database_session, claim_id, GARAGE_ESTIMATE, claimant_id,
+        garage_parts, Decimal("10000.00"), Decimal("0"),
+    )
+    database_session.commit()
+    stored_estimate = load_latest_estimate(database_session, claim_id)
+    # the garage estimate was saved later, but the assessment still wins
+    assert stored_estimate.source == ADJUSTER_ASSESSMENT
+    assert stored_estimate.estimate.parts[0].cost == Decimal("20000.00")
+    assert stored_estimate.estimate.labour_cost == Decimal("5000.00")
+
+ACCIDENT_DETAILS = {
+    "policy_id": "MOT-2026-0001",
+    "vehicle_registration": "DL-01-AB-1234",
+    "incident_date": "2026-12-21",
+    "reported_date": "2026-12-22",
+    "incident_type": "accident",
+    "location": "Delhi",
+    "claimed_amount": "40000",
+    "driver_licence_valid": "true",
+    "third_party_injury": "false",
+}
+
+
+def test_assessment_returns_the_payable_amount_and_shows_on_the_detail(
+    adjuster_client, database_session, policy_details, monkeypatch
+):
+    details = {
+        name: CurrentDetail(value, "system", "test") for name, value in ACCIDENT_DETAILS.items()
+    }
+    monkeypatch.setattr("app.assessment.load_current_details", lambda *args: details)
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    move_to_under_review(database_session, claim_id)
+    headers = bearer_header(adjuster_id)
+
+    response = adjuster_client.post(
+        f"/adjuster/claims/{claim_id}/estimate", json=ASSESSMENT_BODY, headers=headers
+    )
+
+    assert response.status_code == 201
+    assessment = response.json()
+    assert assessment["source"] == "adjuster_assessment"
+    assert Decimal(assessment["payable_amount"]) > 0
+    stored_row = database_session.execute(
+        text("SELECT source, created_by FROM repair_estimates WHERE claim_id = :claim_id"),
+        {"claim_id": claim_id},
+    ).one()
+    assert stored_row.source == "adjuster_assessment"
+    assert stored_row.created_by == adjuster_id
+
+    detail = adjuster_client.get(f"/adjuster/claims/{claim_id}", headers=headers)
+    assert detail.status_code == 200
+    shown = detail.json()["assessment"]
+    assert Decimal(shown["payable_amount"]) == Decimal(assessment["payable_amount"])
+    assert len(shown["steps"]) > 0

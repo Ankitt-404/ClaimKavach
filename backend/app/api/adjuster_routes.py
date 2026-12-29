@@ -5,7 +5,11 @@ from fastapi import APIRouter, Depends, Query,HTTPException
 from pydantic import BaseModel,ConfigDict,Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from decimal import Decimal
 
+from app.api.estimate_schemas import EstimateInput
+from app.assessment import assess_claim, load_latest_assessment
+from app.estimates import ADJUSTER_ASSESSMENT
 from app.api.dependencies import get_database_session, require_adjuster
 from app.claim_details import load_current_details
 from app.state_machine import (
@@ -73,6 +77,7 @@ class AdjusterClaimDetail(BaseModel):
     details: dict[str, str]
     report: ReportView | None
     conversation: list[ConversationTurn]
+    assessment: dict | None = None
 
 @router.get("/claims/{claim_id}", response_model=AdjusterClaimDetail)
 def get_claim_for_review(
@@ -135,6 +140,7 @@ def get_claim_for_review(
             ConversationTurn(speaker=speakers[row.event_type], text=row.message_text or "")
             for row in conversation_rows
         ],
+        assessment=load_latest_assessment(database_session, claim_id),
     )
 
 
@@ -181,6 +187,43 @@ def decide_claim(
     database_session.commit()
     return DecisionResponse(claim_id=claim_id, state=decision_request.decision)
 
-     
+class AssessmentResponse(BaseModel):
+    claim_id: str
+    source: str
+    payable_amount: Decimal
+    is_total_loss: bool
+
+
+@router.post("/claims/{claim_id}/estimate", status_code=201, response_model=AssessmentResponse)
+def save_adjuster_assessment(
+    claim_id: str,
+    estimate_input: EstimateInput,
+    current_user=Depends(require_adjuster),
+    database_session: Session = Depends(get_database_session),
+):
+    claim_row = database_session.execute(
+        text("SELECT id, state, policy_id FROM claims WHERE id = :claim_id FOR UPDATE"),
+        {"claim_id": claim_id},
+    ).one_or_none()
+    if claim_row is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if claim_row.state != "under_review":
+        raise HTTPException(
+            status_code=409, detail="An assessment can only be added while the claim is under review."
+        )
+    calculation = assess_claim(
+        database_session,
+        str(claim_row.id),
+        str(claim_row.policy_id),
+        current_user.user_id,
+        estimate_input,
+    )
+    database_session.commit()
+    return AssessmentResponse(
+        claim_id=str(claim_row.id),
+        source=ADJUSTER_ASSESSMENT,
+        payable_amount=calculation.payable_amount,
+        is_total_loss=calculation.is_total_loss,
+    )
 
 

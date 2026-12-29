@@ -7,7 +7,6 @@ from sqlalchemy.orm import Session
 
 load_dotenv()
 
-
 @pytest.fixture(scope="session")
 def shared_test_engine():
     return create_engine(

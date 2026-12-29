@@ -60,6 +60,21 @@ def load_exclusion_numbers(database_session, policy_id):
         ).scalars()
     )
 
+def build_calculation_input(policy, facts, estimate) -> CalculationInput:
+    return CalculationInput(
+        incident_type=facts.incident_type,
+        incident_date=facts.incident_date,
+        vehicle_year=policy.vehicle_year,
+        idv=policy.idv,
+        compulsory_deductible=policy.compulsory_deductible,
+        voluntary_deductible=policy.voluntary_deductible,
+        zero_depreciation_add_on=policy.zero_depreciation_add_on,
+        zero_depreciation_claims_used=policy.zero_depreciation_claims_used,
+        depreciation_rates=policy.depreciation_rates,
+        parts=estimate.parts if estimate else (),
+        labour_cost=estimate.labour_cost if estimate else Decimal("0"),
+        salvage_value=estimate.salvage_value if estimate else Decimal("0"),
+    )
 
 def run_claim_pipeline(
     database_session,
@@ -120,22 +135,7 @@ def run_claim_pipeline(
         calculation = None
         # Theft settles on IDV, so it needs no repair estimate
         if facts.incident_type == "theft" or estimate is not None:
-            calculation = calculate_payable(
-                CalculationInput(
-                    incident_type=facts.incident_type,
-                    incident_date=facts.incident_date,
-                    vehicle_year=policy.vehicle_year,
-                    idv=policy.idv,
-                    compulsory_deductible=policy.compulsory_deductible,
-                    voluntary_deductible=policy.voluntary_deductible,
-                    zero_depreciation_add_on=policy.zero_depreciation_add_on,
-                    zero_depreciation_claims_used=policy.zero_depreciation_claims_used,
-                    depreciation_rates=policy.depreciation_rates,
-                    parts=estimate.parts if estimate else (),
-                    labour_cost=estimate.labour_cost if estimate else Decimal("0"),
-                    salvage_value=estimate.salvage_value if estimate else Decimal("0"),
-                )
-            )
+            calculation = calculate_payable(build_calculation_input(policy, facts, estimate))
         record_event(
             database_session,
             claim_id,
