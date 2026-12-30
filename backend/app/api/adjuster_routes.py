@@ -6,6 +6,13 @@ from pydantic import BaseModel,ConfigDict,Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from decimal import Decimal
+from fastapi import Response
+
+from app.decision_report import (
+    ReportNotAvailableError,
+    build_decision_report_pdf,
+    load_decision_report_data,
+)
 
 from app.api.estimate_schemas import EstimateInput
 from app.assessment import assess_claim, load_latest_assessment
@@ -226,4 +233,22 @@ def save_adjuster_assessment(
         is_total_loss=calculation.is_total_loss,
     )
 
-
+@router.get("/claims/{claim_id}/decision-report.pdf")
+def download_decision_report(
+    claim_id: str,
+    current_user=Depends(require_adjuster),
+    database_session: Session = Depends(get_database_session),
+):
+    try:
+        report_data = load_decision_report_data(database_session, claim_id)
+    except ReportNotAvailableError as not_available:
+        raise HTTPException(status_code=409, detail=str(not_available))
+    if report_data is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    return Response(
+        content=build_decision_report_pdf(report_data),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="decision-report-{report_data.claim_id}.pdf"'
+        },
+    )

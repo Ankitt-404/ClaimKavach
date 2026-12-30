@@ -13,6 +13,7 @@ from app.models import User
 from app.state_machine import transition_claim
 from app.events import record_event
 from decimal import Decimal
+from app.pdf_text import extract_pdf_text
 
 from app.estimates import ADJUSTER_ASSESSMENT, GARAGE_ESTIMATE, load_latest_estimate, save_estimate
 from app.tools.calculation import PartLine
@@ -349,3 +350,76 @@ def test_assessment_returns_the_payable_amount_and_shows_on_the_detail(
     shown = detail.json()["assessment"]
     assert Decimal(shown["payable_amount"]) == Decimal(assessment["payable_amount"])
     assert len(shown["steps"]) > 0
+
+def record_decision(adjuster_client, claim_id, adjuster_id, reason):
+    response = adjuster_client.post(
+        f"/adjuster/claims/{claim_id}/decision",
+        json={"decision": "approved", "reason": reason},
+        headers=bearer_header(adjuster_id),
+    )
+    assert response.status_code == 200
+
+
+def test_decision_report_needs_a_final_decision(adjuster_client, database_session, policy_details):
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    move_to_under_review(database_session, claim_id)
+    response = adjuster_client.get(
+        f"/adjuster/claims/{claim_id}/decision-report.pdf", headers=bearer_header(adjuster_id)
+    )
+    assert response.status_code == 409
+
+
+def test_decision_report_is_404_for_unknown_claims_and_403_for_claimants(
+    adjuster_client, database_session
+):
+    adjuster_id = create_user(database_session, "adjuster")
+    claimant_id = create_user(database_session, "claimant")
+    unknown_url = f"/adjuster/claims/{uuid.uuid4()}/decision-report.pdf"
+    assert adjuster_client.get(unknown_url, headers=bearer_header(adjuster_id)).status_code == 404
+    assert adjuster_client.get(unknown_url, headers=bearer_header(claimant_id)).status_code == 403
+
+
+def test_decision_report_shows_the_decision_reason_and_assessed_amount(
+    adjuster_client, database_session, policy_details, monkeypatch
+):
+    details = {
+        name: CurrentDetail(value, "system", "test") for name, value in ACCIDENT_DETAILS.items()
+    }
+    monkeypatch.setattr("app.assessment.load_current_details", lambda *args: details)
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    move_to_under_review(database_session, claim_id)
+    headers = bearer_header(adjuster_id)
+    assessment = adjuster_client.post(
+        f"/adjuster/claims/{claim_id}/estimate", json=ASSESSMENT_BODY, headers=headers
+    ).json()
+    record_decision(adjuster_client, claim_id, adjuster_id, "Repair estimate verified.")
+
+    response = adjuster_client.get(
+        f"/adjuster/claims/{claim_id}/decision-report.pdf", headers=headers
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    report_text = extract_pdf_text(response.content)
+    assert "Approved" in report_text
+    assert "Repair estimate verified." in report_text
+    assert f"{Decimal(assessment['payable_amount']):,.2f}" in report_text
+
+
+def test_decision_report_survives_markup_in_the_reason(
+    adjuster_client, database_session, policy_details
+):
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    move_to_under_review(database_session, claim_id)
+    record_decision(adjuster_client, claim_id, adjuster_id, "<b>bold <unclosed & more")
+    response = adjuster_client.get(
+        f"/adjuster/claims/{claim_id}/decision-report.pdf", headers=bearer_header(adjuster_id)
+    )
+    assert response.status_code == 200
+    assert "<unclosed" in extract_pdf_text(response.content)
