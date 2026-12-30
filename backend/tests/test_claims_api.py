@@ -12,6 +12,12 @@ from app.api.dependencies import get_database_session
 from app.auth import create_access_token, hash_password
 from app.models import User
 from app.state_machine import transition_claim
+from io import BytesIO
+from app.events import record_event
+from reportlab.pdfgen import canvas
+
+from app.agents.estimate_reader import EstimateReading, ReadPartLine
+from app.api.dependencies import get_llm_client
 
 POLICY_ID = "MOT-2026-0001"
 DEMO_PASSWORD = "demo-password-123"
@@ -485,5 +491,107 @@ def test_estimate_after_the_claim_left_collecting_is_409(
     database_session.commit()
     response = claims_client.post(
         f"/claims/{claim_id}/estimate", json=ESTIMATE_BODY, headers=bearer_header(user_id)
+    )
+    assert response.status_code == 409
+
+def build_estimate_pdf(lines: list[str]) -> bytes:
+    buffer = BytesIO()
+    pdf_canvas = canvas.Canvas(buffer)
+    for line_number, line in enumerate(lines):
+        pdf_canvas.drawString(72, 750 - 20 * line_number, line)
+    pdf_canvas.showPage()
+    pdf_canvas.save()
+    return buffer.getvalue()
+
+
+class FakeEstimateReader:
+    def __init__(self, reading: EstimateReading):
+        self.reading = reading
+
+    def complete_structured(self, database_session, claim_id, messages, output_model):
+        return self.reading
+
+
+def use_fake_reader(claims_client, reading: EstimateReading) -> None:
+    claims_client.app.dependency_overrides[get_llm_client] = lambda: FakeEstimateReader(reading)
+
+
+ESTIMATE_PDF_LINES = [
+    "Garage estimate for vehicle DL-01-AB-1234",
+    "Front bumper replacement 25000.00",
+    "Labour charges 15000.00",
+]
+BUMPER_READING = EstimateReading(
+    parts=[
+        ReadPartLine(
+            description="Front bumper replacement",
+            part_type="fibre_plastic",
+            amount_as_printed="25000.00",
+        )
+    ],
+    labour_as_printed="15000.00",
+)
+
+
+def upload_estimate(claims_client, claim_id, user_id, pdf_bytes):
+    return claims_client.post(
+        f"/claims/{claim_id}/estimate/draft",
+        files={"estimate_pdf": ("estimate.pdf", pdf_bytes, "application/pdf")},
+        headers=bearer_header(user_id),
+    )
+
+
+def test_uploaded_estimate_returns_a_draft_and_saves_nothing(
+    claims_client, database_session, policy_details
+):
+    use_fake_reader(claims_client, BUMPER_READING)
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = upload_estimate(
+        claims_client, claim_id, user_id, build_estimate_pdf(ESTIMATE_PDF_LINES)
+    )
+    assert response.status_code == 200
+    draft = response.json()
+    assert draft["parts"][0]["cost"] == "25000.00"
+    assert draft["labour_cost"] == "15000.00"
+    assert draft["rejected_line_count"] == 0
+    saved_count = database_session.execute(
+        text("SELECT count(*) FROM repair_estimates WHERE claim_id = :claim_id"),
+        {"claim_id": claim_id},
+    ).scalar()
+    assert saved_count == 0
+
+
+def test_non_pdf_upload_is_422(claims_client, database_session, policy_details):
+    use_fake_reader(claims_client, BUMPER_READING)
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    response = upload_estimate(claims_client, claim_id, user_id, b"not a pdf at all")
+    assert response.status_code == 422
+
+
+def test_draft_on_another_users_claim_is_404_and_adjuster_is_403(
+    claims_client, database_session, policy_details
+):
+    use_fake_reader(claims_client, BUMPER_READING)
+    owner_id = create_user(database_session, "claimant")
+    other_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim_through_api(claims_client, owner_id, policy_details)
+    pdf_bytes = build_estimate_pdf(ESTIMATE_PDF_LINES)
+    assert upload_estimate(claims_client, claim_id, other_id, pdf_bytes).status_code == 404
+    assert upload_estimate(claims_client, claim_id, adjuster_id, pdf_bytes).status_code == 403
+
+
+def test_draft_after_the_claim_left_collecting_is_409(
+    claims_client, database_session, policy_details
+):
+    use_fake_reader(claims_client, BUMPER_READING)
+    user_id = create_user(database_session, "claimant")
+    claim_id = create_claim_through_api(claims_client, user_id, policy_details)
+    transition_claim(database_session, claim_id, "verifying", "system", "test")
+    database_session.commit()
+    response = upload_estimate(
+        claims_client, claim_id, user_id, build_estimate_pdf(ESTIMATE_PDF_LINES)
     )
     assert response.status_code == 409

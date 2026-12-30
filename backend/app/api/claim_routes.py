@@ -12,7 +12,10 @@ from sqlalchemy.exc import OperationalError
 from app.claim_details import load_current_details
 from app.state_machine import InvalidTransitionError, PermissionDeniedError, transition_claim
 from decimal import Decimal
-
+from fastapi import File, UploadFile
+from app.events import record_event
+from app.agents.estimate_reader import draft_estimate_from_pdf_text
+from app.pdf_text import MAX_PDF_BYTES, PdfRejectedError, extract_pdf_text
 from app.api.estimate_schemas import EstimateInput
 from app.estimates import GARAGE_ESTIMATE, save_estimate
 from app.submission import submit_claim
@@ -325,4 +328,79 @@ def save_garage_estimate(
         parts_total=sum((part.cost for part in parts), Decimal("0")),
         labour_cost=estimate_input.labour_cost,
         salvage_value=estimate_input.salvage_value,
+    )
+
+class DraftPartView(BaseModel):
+    description: str
+    part_type: str
+    cost: Decimal
+
+
+class EstimateDraftResponse(BaseModel):
+    parts: list[DraftPartView]
+    labour_cost: Decimal | None
+    rejected_line_count: int
+
+
+@router.post("/{claim_id}/estimate/draft", response_model=EstimateDraftResponse)
+def draft_estimate_from_upload(
+    claim_id: str,
+    estimate_pdf: UploadFile = File(...),
+    current_user=Depends(require_claimant),
+    database_session: Session = Depends(get_database_session),
+    llm_client=Depends(get_llm_client),
+):
+    """Reads an uploaded garage estimate and returns a draft. Nothing is saved as an
+    estimate: the claimant checks the draft and confirms it through POST /estimate."""
+    claim_row = database_session.execute(
+        text("SELECT id, state FROM claims WHERE id = :claim_id AND claimant_user_id = :user_id"),
+        {"claim_id": claim_id, "user_id": current_user.user_id},
+    ).one_or_none()
+    if claim_row is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if claim_row.state != "collecting":
+        raise HTTPException(
+            status_code=409,
+            detail="An estimate can only be added while the claim is being filled in.",
+        )
+    owned_claim_id = str(claim_row.id)
+    # end the read transaction now, so no connection sits idle during the slow model call
+    database_session.commit()
+
+    pdf_bytes = estimate_pdf.file.read(MAX_PDF_BYTES + 1)
+    try:
+        pdf_text = extract_pdf_text(pdf_bytes)
+    except PdfRejectedError as rejection:
+        raise HTTPException(status_code=422, detail=str(rejection))
+    try:
+        draft = draft_estimate_from_pdf_text(database_session, llm_client, owned_claim_id, pdf_text)
+        record_event(
+            database_session,
+            owned_claim_id,
+            "estimate_draft_created",
+            {
+                "part_count": len(draft.parts),
+                "rejected_line_count": draft.rejected_line_count,
+                "labour_found": draft.labour_cost is not None,
+            },
+        )
+        database_session.commit()
+    except SpendCapExceededError:
+        database_session.commit()
+        raise HTTPException(status_code=429, detail="Usage limit reached. Try again later.")
+    except LlmUnavailableError:
+        database_session.commit()  # keeps the failed-call event
+        raise HTTPException(status_code=503, detail="The reader is unavailable. Try again shortly.")
+    except OperationalError:
+        database_session.rollback()
+        raise HTTPException(status_code=503, detail="Temporary database problem. Try again.")
+    return EstimateDraftResponse(
+        parts=[
+            DraftPartView(
+                description=part.description, part_type=part.part_type, cost=part.cost
+            )
+            for part in draft.parts
+        ],
+        labour_cost=draft.labour_cost,
+        rejected_line_count=draft.rejected_line_count,
     )
