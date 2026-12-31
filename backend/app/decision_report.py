@@ -178,14 +178,35 @@ def build_decision_report_pdf(report_data: DecisionReportData) -> bytes:
     if report_data.report is None:
         story.append(Paragraph("No findings report was compiled.", body_style))
     else:
+        hidden_source_prefixes = ("D",)  # claim details are already in the table above
+        outdated_source_ids = {"N1", "N2"} if report_data.assessment is not None else set()
+        hidden_table_prefixes = ("D", "P")  # clause quotes are already in the finding lines
+        hidden_table_prefixes = ("D", "P")  # clause quotes are already in the finding lines
+        # the submission report predates the adjuster's assessment, so its notes about
+        # the estimate are out of date once an assessment exists
+
+        def is_shown(source_ids: list[str]) -> bool:
+            if outdated_source_ids & set(source_ids):
+                return False
+            return not (source_ids and all(
+                source_id.startswith(hidden_table_prefixes) for source_id in source_ids
+            ))
+
         for line in report_data.report["lines"]:
+            if not is_shown(line["source_ids"]):
+                continue
             source_note = f" [{', '.join(line['source_ids'])}]" if line["source_ids"] else ""
             story.append(Paragraph(safe_text(f"{line['text']}{source_note}"), body_style))
-        if report_data.report["sources"]:
+        shown_sources = [
+            (source_id, source_text)
+            for source_id, source_text in sorted(report_data.report["sources"].items())
+            if source_id not in outdated_source_ids
+            and not source_id.startswith(hidden_source_prefixes)
+        ]
+        if shown_sources:
             story.append(Spacer(1, 3 * mm))
             add_table(
-                [[source_id, source_text]
-                 for source_id, source_text in sorted(report_data.report["sources"].items())],
+                [[source_id, source_text] for source_id, source_text in shown_sources],
                 [20 * mm, 150 * mm],
             )
         if report_data.report["failure_reason"]:

@@ -423,3 +423,41 @@ def test_decision_report_survives_markup_in_the_reason(
     )
     assert response.status_code == 200
     assert "<unclosed" in extract_pdf_text(response.content)
+
+def test_decision_report_drops_outdated_estimate_notes_once_assessed(
+    adjuster_client, database_session, policy_details, monkeypatch
+):
+    details = {
+        name: CurrentDetail(value, "system", "test") for name, value in ACCIDENT_DETAILS.items()
+    }
+    monkeypatch.setattr("app.assessment.load_current_details", lambda *args: details)
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    move_to_under_review(database_session, claim_id)
+    record_event(
+        database_session,
+        claim_id,
+        "report_compiled",
+        {
+            "lines": [
+                {"text": "Payable amount not calculated: no itemised repair estimate.",
+                 "source_ids": ["N1"]},
+                {"text": "Reported within limit: passed", "source_ids": ["V1"]},
+            ],
+            "sources": {"N1": "Payable amount not calculated.", "V1": "Check passed"},
+            "rejected": [],
+            "failure_reason": None,
+        },
+    )
+    headers = bearer_header(adjuster_id)
+    adjuster_client.post(
+        f"/adjuster/claims/{claim_id}/estimate", json=ASSESSMENT_BODY, headers=headers
+    )
+    record_decision(adjuster_client, claim_id, adjuster_id, "Verified.")
+    response = adjuster_client.get(
+        f"/adjuster/claims/{claim_id}/decision-report.pdf", headers=headers
+    )
+    report_text = extract_pdf_text(response.content)
+    assert "no itemised repair estimate" not in report_text
+    assert "Reported within limit" in report_text
