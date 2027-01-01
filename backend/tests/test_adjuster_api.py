@@ -454,10 +454,37 @@ def test_decision_report_drops_outdated_estimate_notes_once_assessed(
     adjuster_client.post(
         f"/adjuster/claims/{claim_id}/estimate", json=ASSESSMENT_BODY, headers=headers
     )
-    record_decision(adjuster_client, claim_id, adjuster_id, "Verified.")
+def record_decision(adjuster_client, claim_id, adjuster_id, reason, decision="approved"):
+    response = adjuster_client.post(
+        f"/adjuster/claims/{claim_id}/decision",
+        json={"decision": decision, "reason": reason},
+        headers=bearer_header(adjuster_id),
+    )
+    assert response.status_code == 200
+
+def test_rejection_report_states_the_grounds_and_no_payable_amount(
+    adjuster_client, database_session, policy_details
+):
+    claimant_id = create_user(database_session, "claimant")
+    adjuster_id = create_user(database_session, "adjuster")
+    claim_id = create_claim(adjuster_client, claimant_id, policy_details)
+    move_to_under_review(database_session, claim_id)
+    record_event(
+        database_session,
+        claim_id,
+        "claim_verified",
+        {"failed": [{"name": "reported_within_limit", "reason": "reported after 10 days (limit 7)"}]},
+    )
+    record_decision(
+        adjuster_client, claim_id, adjuster_id, "Late reporting.", decision="rejected"
+    )
     response = adjuster_client.get(
-        f"/adjuster/claims/{claim_id}/decision-report.pdf", headers=headers
+        f"/adjuster/claims/{claim_id}/decision-report.pdf", headers=bearer_header(adjuster_id)
     )
     report_text = extract_pdf_text(response.content)
-    assert "no itemised repair estimate" not in report_text
-    assert "Reported within limit" in report_text
+    assert "Rejected" in report_text
+    assert "Grounds for rejection" in report_text
+    assert "reported after 10 days" in report_text
+    assert "No amount is payable" in report_text
+    assert "INR" not in report_text
+

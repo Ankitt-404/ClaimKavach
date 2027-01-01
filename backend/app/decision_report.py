@@ -39,6 +39,7 @@ class DecisionReportData:
     report: dict | None
     assessment: dict | None
     calculated_payable: str | None
+    failed_checks: tuple = ()
 
 
 def load_decision_report_data(database_session, claim_id: str) -> DecisionReportData | None:
@@ -78,6 +79,15 @@ def load_decision_report_data(database_session, claim_id: str) -> DecisionReport
         ),
         {"claim_id": claim_id},
     ).scalar_one_or_none()
+    verification_payload = database_session.execute(
+        text(
+            "SELECT payload FROM claim_events "
+            "WHERE claim_id = :claim_id AND event_type = 'claim_verified' "
+            "ORDER BY id DESC LIMIT 1"
+        ),
+        {"claim_id": claim_id},
+    ).scalar_one_or_none()
+    failed_checks = tuple((verification_payload or {}).get("failed", []))
     current_details = load_current_details(database_session, claim_id)
     return DecisionReportData(
         claim_id=str(claim_row.id),
@@ -91,6 +101,7 @@ def load_decision_report_data(database_session, claim_id: str) -> DecisionReport
         report=report_payload,
         assessment=load_latest_assessment(database_session, claim_id),
         calculated_payable=calculated_payable,
+        failed_checks=failed_checks,
     )
 
 
@@ -135,12 +146,31 @@ def build_decision_report_pdf(report_data: DecisionReportData) -> bytes:
         ],
         [40 * mm, 130 * mm],
     )
+    if report_data.decision == "rejected":
+        add_heading("Grounds for rejection")
+        if report_data.failed_checks:
+            add_table(
+                [["Check", "Result"]]
+                + [
+                    [check["name"].replace("_", " "), check["reason"]]
+                    for check in report_data.failed_checks
+                ],
+                [60 * mm, 110 * mm],
+                header=True,
+            )
+        else:
+            story.append(Paragraph(
+                "No automated check failed. The decision rests on the adjuster's reason above.",
+                body_style,
+            ))
 
     add_heading("Reason for the decision")
     story.append(Paragraph(safe_text(report_data.reason), body_style))
 
     add_heading("Payable amount")
-    if report_data.assessment is not None:
+    if report_data.decision == "rejected":
+        story.append(Paragraph("No amount is payable: the claim was rejected.", body_style))
+    elif report_data.assessment is not None:
         story.append(Paragraph(
             safe_text(f"{format_money(report_data.assessment['payable_amount'])} "
                       "(from the adjuster's assessment)"),
